@@ -732,16 +732,35 @@ def main(argv=None) -> int:
         try:
             import cairo
         except ImportError:
-            return
+            return False
         gdk_win = win.get_window()
         if gdk_win is None:
-            return
+            return False
+        # Gtk.Overlay gives each overlay child its own GdkWindow, so the
+        # button's allocation x/y are (0, 0) in that child window — translate
+        # into win coordinates for the input shape.
+        coords = hide_btn.translate_coordinates(win, 0, 0)
+        if coords is None:
+            return False
+        bx, by = coords
         alloc = hide_btn.get_allocation()
-        rect = cairo.RectangleInt(alloc.x, alloc.y, max(1, alloc.width), max(1, alloc.height))
+        if alloc.width <= 1 or alloc.height <= 1:
+            return False
+        rect = cairo.RectangleInt(int(bx), int(by), int(alloc.width), int(alloc.height))
         gdk_win.input_shape_combine_region(cairo.Region(rect), 0, 0)
+        # Push the region to the compositor on Wayland (applies on commit).
+        win.queue_draw()
+        return False
 
-    hide_btn.connect("size-allocate", update_input_region)
-    win.connect("map-event", update_input_region)
+    def schedule_input_region(*_args):
+        GLib.idle_add(update_input_region)
+        return False
+
+    # Window resizes move the bottom-right button without changing its size,
+    # so watch win too — not just the button's own size-allocate.
+    win.connect("size-allocate", schedule_input_region)
+    hide_btn.connect("size-allocate", schedule_input_region)
+    win.connect("map-event", schedule_input_region)
 
     stop_evt = threading.Event()
 

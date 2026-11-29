@@ -390,6 +390,8 @@ impl HostState {
         let (w, h) = self.fullscreen_window_size();
         self.width = w;
         self.height = h;
+        self.dest_width = w;
+        self.dest_height = h;
         if let Some(vp) = &self.viewport {
             vp.set_destination(w as i32, h as i32);
         }
