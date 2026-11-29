@@ -703,77 +703,69 @@ def main(argv=None) -> int:
 
     area = Gtk.DrawingArea()
     area.connect("draw", on_draw)
+    win.add(area)
 
-    overlay = Gtk.Overlay()
-    overlay.add(area)
-    win.add(overlay)
+    # Make the full-screen diagnostic card 100% click-through (same pattern as
+    # zaxis_hud.py) so slot windows underneath receive all pointer input.
+    def make_card_click_through(widget):
+        try:
+            import cairo
+            widget.input_shape_combine_region(cairo.Region())
+        except Exception as exc:
+            print(f"[head_card] click-through region failed: {exc}", file=sys.stderr, flush=True)
+
+    win.connect("realize", make_card_click_through)
+
+    # Separate tiny Layer.OVERLAY surface for the dismiss button: its entire
+    # wl_surface IS the button, avoiding Gtk.Overlay child-window input-shape
+    # coordinate mismatches altogether.
+    btn_win = Gtk.Window()
+    btn_win.set_decorated(False)
+    GtkLayerShell.init_for_window(btn_win)
+    GtkLayerShell.set_layer(btn_win, GtkLayerShell.Layer.OVERLAY)
+    GtkLayerShell.set_namespace(btn_win, f"atop-test-surface-btn-s{args.slot}-h{args.head}")
+    GtkLayerShell.set_keyboard_mode(btn_win, GtkLayerShell.KeyboardMode.NONE)
+    GtkLayerShell.set_exclusive_zone(btn_win, 0)
+    GtkLayerShell.set_anchor(btn_win, GtkLayerShell.Edge.BOTTOM, True)
+    GtkLayerShell.set_anchor(btn_win, GtkLayerShell.Edge.RIGHT, True)
+    GtkLayerShell.set_margin(btn_win, GtkLayerShell.Edge.BOTTOM, 36)
+    GtkLayerShell.set_margin(btn_win, GtkLayerShell.Edge.RIGHT, 36)
+    if chosen is not None:
+        GtkLayerShell.set_monitor(btn_win, chosen)
 
     state["hidden"] = False
     state["hidden_sig"] = None
 
     hide_btn = Gtk.Button(label="hide until next freeze/throttle")
-    hide_btn.set_halign(Gtk.Align.END)
-    hide_btn.set_valign(Gtk.Align.END)
-    hide_btn.set_margin_end(12)
-    hide_btn.set_margin_bottom(12)
+    btn_win.add(hide_btn)
 
-    def on_hide_clicked(_btn):
-        print(f"[head_card] hide_btn clicked (s{args.slot}-h{args.head})", file=sys.stderr, flush=True)
+    def _hide_both():
+        btn_win.hide()
+        win.hide()
+        return False
+
+    def _show_both():
+        win.show_all()
+        btn_win.show_all()
+        return False
+
+    def on_hide_triggered(reason: str):
+        print(f"[head_card] hide triggered via {reason} (s{args.slot}-h{args.head})", file=sys.stderr, flush=True)
         state["hidden"] = True
-        GLib.idle_add(win.hide)
+        GLib.idle_add(_hide_both)
 
-    hide_btn.connect("clicked", on_hide_clicked)
-    overlay.add_overlay(hide_btn)
-    overlay.set_overlay_pass_through(hide_btn, False)
-
-    # Restrict the layer surface's input region to hide_btn's allocation so
-    # clicks elsewhere pass through to slot windows underneath. Without this
-    # the Layer.TOP surface swallows every pointer event on the output.
-    def update_input_region(*_args):
-        try:
-            import cairo
-        except ImportError as exc:
-            print(f"[head_card] cairo import failed: {exc}", file=sys.stderr, flush=True)
-            return False
-        gdk_win = win.get_window()
-        if gdk_win is None:
-            return False
-        # Gtk.Overlay gives each overlay child its own GdkWindow, so the
-        # button's allocation x/y are (0, 0) in that child window — translate
-        # into win coordinates for the input shape.
-        coords = hide_btn.translate_coordinates(win, 0, 0)
-        if coords is None:
-            return False
-        bx, by = coords
-        alloc = hide_btn.get_allocation()
-        if alloc.width <= 1 or alloc.height <= 1:
-            return False
-        rect = cairo.RectangleInt(int(bx), int(by), int(alloc.width), int(alloc.height))
-        region = cairo.Region(rect)
-        # Widget-level call so GTK preserves the shape across resizes; the
-        # GdkWindow call applies it to the current surface (committed on
-        # Wayland with the queued draw below).
-        win.input_shape_combine_region(region)
-        gdk_win.input_shape_combine_region(region, 0, 0)
-        win.queue_draw()
-        print(
-            f"[head_card] input_region := ({rect.x}, {rect.y}, {rect.width}x{rect.height}) "
-            f"in win ({win.get_allocated_width()}x{win.get_allocated_height()})",
-            file=sys.stderr,
-            flush=True,
-        )
+    def on_btn_press(_widget, event):
+        if event.button == 1:
+            on_hide_triggered("button-press")
+            return True
         return False
 
-    def schedule_input_region(*_args):
-        GLib.idle_add(update_input_region)
-        return False
-
-    # Window resizes move the bottom-right button without changing its size,
-    # so watch win too — not just the button's own size-allocate. Note:
-    # map-event is X11-only; on Wayland use the GtkWidget::map signal.
-    win.connect("size-allocate", schedule_input_region)
-    hide_btn.connect("size-allocate", schedule_input_region)
-    win.connect("map", schedule_input_region)
+    hide_btn.connect("enter-notify-event", lambda *_: (
+        print(f"[head_card] hide_btn pointer enter (s{args.slot}-h{args.head})", file=sys.stderr, flush=True),
+        False,
+    )[1])
+    hide_btn.connect("button-press-event", on_btn_press)
+    hide_btn.connect("clicked", lambda _b: on_hide_triggered("clicked"))
 
     stop_evt = threading.Event()
 
@@ -785,7 +777,7 @@ def main(argv=None) -> int:
             if state["hidden_sig"] is not None and sig != state["hidden_sig"]:
                 state["hidden"] = False
                 state["hidden_sig"] = None
-                GLib.idle_add(win.show_all)
+                GLib.idle_add(_show_both)
             else:
                 return
         else:
@@ -850,6 +842,7 @@ def main(argv=None) -> int:
 
     GLib.timeout_add(1000, watch_pidfile)
     win.show_all()
+    btn_win.show_all()
     Gtk.main()
     if args.pidfile:
         try:
