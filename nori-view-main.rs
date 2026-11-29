@@ -1233,8 +1233,13 @@ impl Dispatch<XdgSurface, ()> for HostState {
             if let Some(vp) = &state.viewport {
                 vp.set_destination(dw as i32, dh as i32);
             }
-            if let Some(surf) = &state.surface {
-                surf.commit();
+            // Commit the new destination — but only once a buffer exists.
+            // An empty commit (set_destination with no attached buffer)
+            // before the first frame can wedge a newly mapped toplevel.
+            if state.configured {
+                if let Some(surf) = &state.surface {
+                    surf.commit();
+                }
             }
             if !state.configured {
                 if let (Some((buf, _, w, h)), Some(host_surf)) =
@@ -1316,6 +1321,13 @@ impl Dispatch<WlSurface, ()> for HostState {
         match event {
             SE::Enter { output } => {
                 state.current_output = Some(output.id());
+                // The output we are on determines fullscreen dest size, so
+                // re-resolve it now — otherwise a PreferredScale or
+                // MoveWindowToMonitor Leave that fired first leaves dest
+                // stuck at the previous output's geometry.
+                if state.toplevel_fullscreen {
+                    state.refresh_fullscreen_destination();
+                }
             }
             SE::Leave { output } => {
                 if state.current_output.as_ref() == Some(&output.id()) {
