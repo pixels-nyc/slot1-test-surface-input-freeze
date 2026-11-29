@@ -718,6 +718,7 @@ def main(argv=None) -> int:
     hide_btn.set_margin_bottom(12)
 
     def on_hide_clicked(_btn):
+        print(f"[head_card] hide_btn clicked (s{args.slot}-h{args.head})", file=sys.stderr, flush=True)
         state["hidden"] = True
         GLib.idle_add(win.hide)
 
@@ -731,7 +732,8 @@ def main(argv=None) -> int:
     def update_input_region(*_args):
         try:
             import cairo
-        except ImportError:
+        except ImportError as exc:
+            print(f"[head_card] cairo import failed: {exc}", file=sys.stderr, flush=True)
             return False
         gdk_win = win.get_window()
         if gdk_win is None:
@@ -747,9 +749,19 @@ def main(argv=None) -> int:
         if alloc.width <= 1 or alloc.height <= 1:
             return False
         rect = cairo.RectangleInt(int(bx), int(by), int(alloc.width), int(alloc.height))
-        gdk_win.input_shape_combine_region(cairo.Region(rect), 0, 0)
-        # Push the region to the compositor on Wayland (applies on commit).
+        region = cairo.Region(rect)
+        # Widget-level call so GTK preserves the shape across resizes; the
+        # GdkWindow call applies it to the current surface (committed on
+        # Wayland with the queued draw below).
+        win.input_shape_combine_region(region)
+        gdk_win.input_shape_combine_region(region, 0, 0)
         win.queue_draw()
+        print(
+            f"[head_card] input_region := ({rect.x}, {rect.y}, {rect.width}x{rect.height}) "
+            f"in win ({win.get_allocated_width()}x{win.get_allocated_height()})",
+            file=sys.stderr,
+            flush=True,
+        )
         return False
 
     def schedule_input_region(*_args):
@@ -757,10 +769,11 @@ def main(argv=None) -> int:
         return False
 
     # Window resizes move the bottom-right button without changing its size,
-    # so watch win too — not just the button's own size-allocate.
+    # so watch win too — not just the button's own size-allocate. Note:
+    # map-event is X11-only; on Wayland use the GtkWidget::map signal.
     win.connect("size-allocate", schedule_input_region)
     hide_btn.connect("size-allocate", schedule_input_region)
-    win.connect("map-event", schedule_input_region)
+    win.connect("map", schedule_input_region)
 
     stop_evt = threading.Event()
 
