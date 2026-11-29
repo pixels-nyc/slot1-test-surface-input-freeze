@@ -1,0 +1,3 @@
+[nori-view] Releasing all 3 held keys on slot
+[nori-view] Shortcuts inhibitor: INACTIVE (released to host)
+[nori-view] Shutting down Zero-Copy DMA-BUF Bridge
