@@ -725,6 +725,24 @@ def main(argv=None) -> int:
     overlay.add_overlay(hide_btn)
     overlay.set_overlay_pass_through(hide_btn, False)
 
+    # Restrict the layer surface's input region to hide_btn's allocation so
+    # clicks elsewhere pass through to slot windows underneath. Without this
+    # the Layer.TOP surface swallows every pointer event on the output.
+    def update_input_region(*_args):
+        try:
+            import cairo
+        except ImportError:
+            return
+        gdk_win = win.get_window()
+        if gdk_win is None:
+            return
+        alloc = hide_btn.get_allocation()
+        rect = cairo.RectangleInt(alloc.x, alloc.y, max(1, alloc.width), max(1, alloc.height))
+        gdk_win.input_shape_combine_region(cairo.Region(rect), 0, 0)
+
+    hide_btn.connect("size-allocate", update_input_region)
+    win.connect("map-event", update_input_region)
+
     stop_evt = threading.Event()
 
     def refresh():

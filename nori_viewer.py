@@ -2715,12 +2715,13 @@ def attach_slot(
             else:
                 args.append("--fullscreen")
 
-            # Route viewer output to a per-slot log instead of /dev/null: the
-            # DnD/cursor diagnostics there are the only window into bridge
-            # health (a silently deaf viewer looks identical otherwise).
-            viewer_log = open(
-                f"/tmp/nori-viewer-slot{slot}.log", "w", buffering=1
-            )
+            # Route viewer output to a per-head log instead of /dev/null (and
+            # instead of one shared per-slot path that all heads truncate and
+            # interleave): the DnD/cursor diagnostics there are the only
+            # window into bridge health (a silently deaf viewer looks
+            # identical otherwise). Head-specific logs keep head-1 (e.g.
+            # 1.25x fractional scale) separate from heads 2-3 (1024x768).
+            viewer_log = open(_viewer_log_path(slot, head=h), "w", buffering=1)
             viewer_env = dict(os.environ)
             try:
                 from zaxis_prefs import idle_settings

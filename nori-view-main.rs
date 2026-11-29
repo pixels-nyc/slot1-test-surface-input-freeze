@@ -33,6 +33,7 @@ use wayland_client::protocol::{
     wl_touch::{self, WlTouch},
 };
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
+use wayland_client::backend::ObjectId;
 
 use wayland_protocols::ext::image_capture_source::v1::client::{
     ext_image_capture_source_v1::ExtImageCaptureSourceV1,
@@ -148,6 +149,14 @@ struct Args {
 fn physical_from_logical_120(logical: u32, scale_120: u32) -> u32 {
     let s = if scale_120 == 0 { 120 } else { scale_120 };
     ((logical as u64 * s as u64 + 60) / 120).max(1) as u32
+}
+
+/// Per-host-output geometry for fullscreen sizing.
+#[derive(Clone, Copy, Default)]
+struct HostOutput {
+    mode_w: u32,
+    mode_h: u32,
+    scale: i32,
 }
 
 /// Convert a physical pixel dimension to surface-local (logical) units using
@@ -295,6 +304,20 @@ struct HostState {
     output_width: u32,
     output_height: u32,
     output_scale: i32,
+    /// Per-output physical geometry keyed by WlOutput object id. The legacy
+    /// output_width/height/scale fields are last-event-wins across ALL host
+    /// outputs; this map lets fullscreen sizing use the output the surface is
+    /// actually on (tracked via wl_surface Enter/Leave in current_output).
+    host_outputs: HashMap<ObjectId, HostOutput>,
+    current_output: Option<ObjectId>,
+    /// Single source of truth for vp.set_destination + MotionAbsolute
+    /// normalization. Updated only in xdg_surface Configure after ack.
+    dest_width: u32,
+    dest_height: u32,
+    /// Staged by xdg_toplevel Configure; applied in xdg_surface Configure.
+    pending_width: u32,
+    pending_height: u32,
+    pending_fullscreen: Option<bool>,
 
     pointer_events: Vec<PointerEvent>,
     keyboard_events: Vec<KeyboardEvent>,
@@ -325,8 +348,23 @@ impl HostState {
     /// (1920/2=960 vs true 1280 logical), so configure size wins whenever
     /// the compositor sent one.
     fn fullscreen_window_size(&self) -> (u32, u32) {
-        if self.width > 0 && self.height > 0 {
-            return (self.width, self.height);
+        // Prefer the per-output geometry of the output the surface is
+        // actually on (tracked via wl_surface Enter/Leave); the stale
+        // self.width path that short-circuited here is gone — callers pass
+        // explicit pending configure sizes instead.
+        if let Some(id) = &self.current_output {
+            if let Some(o) = self.host_outputs.get(id) {
+                if o.mode_w > 0 && o.mode_h > 0 {
+                    if self.fractional_scale_received {
+                        return (
+                            logical_from_physical_120(o.mode_w, self.preferred_scale_120),
+                            logical_from_physical_120(o.mode_h, self.preferred_scale_120),
+                        );
+                    }
+                    let s = o.scale.max(1) as u32;
+                    return (o.mode_w / s, o.mode_h / s);
+                }
+            }
         }
         if self.output_width > 0 && self.output_height > 0 {
             if self.fractional_scale_received {
@@ -1108,7 +1146,12 @@ impl Dispatch<WlRegistry, ()> for HostState {
                     state.linux_drm_syncobj = Some(registry.bind(name, 1, qh, ()));
                 }
                 "wl_output" => {
-                    let _out: WlOutput = registry.bind(name, version.min(4), qh, ());
+                    let out: WlOutput = registry.bind(name, version.min(4), qh, ());
+                    // Key per-output geometry by proxy id; the
+                    // Dispatch<WlOutput, ()> handler keys off the event's
+                    // proxy id, so last-output-wins can no longer clobber
+                    // the output the surface is actually on.
+                    state.host_outputs.insert(out.id(), HostOutput::default());
                 }
                 "wl_data_device_manager" => {
                     state.dnd.dd_manager = Some(registry.bind(name, version.min(3), qh, ()));
@@ -1123,18 +1166,27 @@ impl Dispatch<WlRegistry, ()> for HostState {
 }
 
 impl Dispatch<WlOutput, ()> for HostState {
-    fn event(state: &mut Self, _: &WlOutput, event: wl_output::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+    fn event(state: &mut Self, proxy: &WlOutput, event: wl_output::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         match event {
             wl_output::Event::Mode { width, height, flags, .. } => {
                 if let WEnum::Value(flags) = flags {
-                    if flags.contains(wl_output::Mode::Current) || state.output_width == 0 {
-                        state.output_width = width as u32;
-                        state.output_height = height as u32;
+                    if flags.contains(wl_output::Mode::Current) {
+                        let e = state.host_outputs.entry(proxy.id()).or_default();
+                        e.mode_w = width as u32;
+                        e.mode_h = height as u32;
+                        // Keep legacy fields as a fallback aggregate only.
+                        if state.output_width == 0 {
+                            state.output_width = width as u32;
+                            state.output_height = height as u32;
+                        }
                     }
                 }
             }
             wl_output::Event::Scale { factor } => {
-                state.output_scale = factor;
+                state.host_outputs.entry(proxy.id()).or_default().scale = factor;
+                if state.output_scale == 1 {
+                    state.output_scale = factor;
+                }
             }
             _ => {}
         }
@@ -1157,8 +1209,30 @@ impl Dispatch<XdgSurface, ()> for HostState {
     fn event(state: &mut Self, surface: &XdgSurface, event: xdg_surface::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         if let xdg_surface::Event::Configure { serial } = event {
             surface.ack_configure(serial);
+            // Apply staged toplevel configure AFTER ack (single source of
+            // truth for dest size). Explicit size wins; else when fullscreen,
+            // compute logical size from the current output.
+            if let Some(fs) = state.pending_fullscreen.take() {
+                state.toplevel_fullscreen = fs;
+            }
+            let (dw, dh) = if state.pending_width > 0 && state.pending_height > 0 {
+                (state.pending_width, state.pending_height)
+            } else if state.toplevel_fullscreen {
+                state.fullscreen_window_size()
+            } else {
+                (state.width, state.height)
+            };
+            state.pending_width = 0;
+            state.pending_height = 0;
+            state.width = dw;
+            state.height = dh;
+            state.dest_width = dw;
+            state.dest_height = dh;
             if let Some(vp) = &state.viewport {
-                vp.set_destination(state.width as i32, state.height as i32);
+                vp.set_destination(dw as i32, dh as i32);
+            }
+            if let Some(surf) = &state.surface {
+                surf.commit();
             }
             if !state.configured {
                 if let (Some((buf, _, w, h)), Some(host_surf)) =
@@ -1209,10 +1283,12 @@ impl Dispatch<XdgToplevel, ()> for HostState {
                 let raw: Vec<u32> = states.chunks_exact(4).map(|chunk| u32::from_ne_bytes(chunk.try_into().unwrap())).collect();
                 let activated = raw.iter().any(|s| *s == wayland_protocols::xdg::shell::client::xdg_toplevel::State::Activated as u32);
                 let fullscreen_now = raw.iter().any(|s| *s == wayland_protocols::xdg::shell::client::xdg_toplevel::State::Fullscreen as u32);
-                if fullscreen_now != state.toplevel_fullscreen {
-                    state.toplevel_fullscreen = fullscreen_now;
-                    state.refresh_fullscreen_destination();
-                }
+                // Stage only — applied in xdg_surface Configure AFTER
+                // ack_configure, with a single commit there. No commit and no
+                // refresh here (configure ordering: surface ack is the fence).
+                state.pending_width = width as u32;
+                state.pending_height = height as u32;
+                state.pending_fullscreen = Some(fullscreen_now);
                 if state.is_focused != activated {
                     println!("[nori-view] Focus transition: is_focused={activated}");
                     state.is_focused = activated;
@@ -1222,16 +1298,7 @@ impl Dispatch<XdgToplevel, ()> for HostState {
                         state.unfocused_since = Some(std::time::Instant::now());
                     }
                 }
-                if width > 0 && height > 0 {
-                    state.width = width as u32;
-                    state.height = height as u32;
-                    if let Some(vp) = &state.viewport {
-                        vp.set_destination(width, height);
-                    }
-                    if let Some(surface) = &state.surface {
-                        surface.commit();
-                    }
-                }
+                // (width/height application moved to xdg_surface Configure.)
             }
             xdg_toplevel::Event::Close => {
                 state.closed = true;
@@ -1242,7 +1309,20 @@ impl Dispatch<XdgToplevel, ()> for HostState {
 }
 
 impl Dispatch<WlSurface, ()> for HostState {
-    fn event(_: &mut Self, _: &WlSurface, _: wayland_client::protocol::wl_surface::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    fn event(state: &mut Self, _: &WlSurface, event: wayland_client::protocol::wl_surface::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        use wayland_client::protocol::wl_surface::Event as SE;
+        match event {
+            SE::Enter { output } => {
+                state.current_output = Some(output.id());
+            }
+            SE::Leave { output } => {
+                if state.current_output.as_ref() == Some(&output.id()) {
+                    state.current_output = None;
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 impl Dispatch<WlSeat, ()> for HostState {
@@ -1960,7 +2040,11 @@ impl Dispatch<WlRegistry, ()> for TargetState {
                 }
                 "zwlr_virtual_pointer_manager_v1" => {
                     let mgr: ZwlrVirtualPointerManagerV1 = registry.bind(name, version.min(2), qh, ());
-                    state.virtual_pointer = Some(mgr.create_virtual_pointer(None, qh, ()));
+                    // NOTE: virtual pointer creation is deferred until after
+                    // `selected` is resolved (see post-selection init), so it
+                    // can be bound to the selected WlOutput on protocol v2.
+                    // An unbound pointer maps absolute motion across the
+                    // entire multi-output bounding box instead of headless-N.
                     state.virtual_pointer_mgr = Some(mgr);
                 }
                 "zwp_virtual_keyboard_manager_v1" => {
@@ -2404,6 +2488,26 @@ fn main() -> Result<()> {
     target_state.selected = Some(selected);
     println!("[nori-view] Selected target output '{}' ({}x{})", target_state.output_name, target_state.width, target_state.height);
 
+    // Create the virtual pointer now that `selected` is resolved, bound to
+    // the selected WlOutput when protocol v2 is available so motion_absolute
+    // maps onto headless-N only (not the whole multi-output bounding box).
+    if target_state.virtual_pointer.is_none() {
+        if let Some(mgr) = &target_state.virtual_pointer_mgr {
+            let entry = &target_state.outputs[selected];
+            let vp = if mgr.version() >= 2 {
+                mgr.create_virtual_pointer_with_output(
+                    target_state.seat.as_ref(),
+                    Some(&entry.output),
+                    &target_qh,
+                    (),
+                )
+            } else {
+                mgr.create_virtual_pointer(target_state.seat.as_ref(), &target_qh, ())
+            };
+            target_state.virtual_pointer = Some(vp);
+        }
+    }
+
     if target_state.virtual_keyboard.is_none() {
         if let (Some(mgr), Some(seat)) = (&target_state.virtual_keyboard_mgr, &target_state.seat) {
             target_state.virtual_keyboard = Some(mgr.create_virtual_keyboard(seat, &target_qh, ()));
@@ -2448,6 +2552,13 @@ fn main() -> Result<()> {
         output_width: 0,
         output_height: 0,
         output_scale: 1,
+        host_outputs: HashMap::new(),
+        current_output: None,
+        dest_width: target_state.width,
+        dest_height: target_state.height,
+        pending_width: 0,
+        pending_height: 0,
+        pending_fullscreen: None,
         pointer_events: Vec::new(),
         keyboard_events: Vec::new(),
         pending_axis_source: wl_pointer::AxisSource::Wheel,
@@ -2499,6 +2610,8 @@ fn main() -> Result<()> {
     if let Some(viewporter) = &host_state.viewporter {
         let vp = viewporter.get_viewport(&host_surface, &host_qh, ());
         vp.set_destination(host_state.width as i32, host_state.height as i32);
+        host_state.dest_width = host_state.width;
+        host_state.dest_height = host_state.height;
         host_state.viewport = Some(vp);
     }
 
@@ -2829,8 +2942,10 @@ fn main() -> Result<()> {
                 for event in host_state.pointer_events.drain(..) {
                     match event {
                         PointerEvent::MotionAbsolute { time, x, y } => {
-                            let norm_x = (x.max(0.0) / host_state.width as f64).min(1.0) * buffer_width as f64;
-                            let norm_y = (y.max(0.0) / host_state.height as f64).min(1.0) * buffer_height as f64;
+                            let dw = host_state.dest_width.max(1) as f64;
+                            let dh = host_state.dest_height.max(1) as f64;
+                            let norm_x = (x.max(0.0) / dw).min(1.0) * buffer_width as f64;
+                            let norm_y = (y.max(0.0) / dh).min(1.0) * buffer_height as f64;
                             vp.motion_absolute(time, norm_x as u32, norm_y as u32, buffer_width, buffer_height);
                         }
                         PointerEvent::Button { time, button, state } => {
@@ -3252,12 +3367,18 @@ mod tests {
             output_width: 0,
             output_height: 0,
             output_scale: 1,
+            host_outputs: HashMap::new(),
+            current_output: None,
+            dest_width: 0,
+            dest_height: 0,
+            pending_width: 0,
+            pending_height: 0,
+            pending_fullscreen: None,
             pointer_events: Vec::new(),
             keyboard_events: Vec::new(),
             pending_axis_source: wl_pointer::AxisSource::Wheel,
             last_axis_value: [0.0; 2],
         last_axis_time: [0; 2],
-        smooth_acc: [0.0; 2],
         smooth_acc: [0.0; 2],
             held_keys: HashSet::new(),
             inhibitor_active: false,
